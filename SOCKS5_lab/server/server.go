@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"log"
 	"net/netip"
 	"time"
 
@@ -21,6 +20,9 @@ func New(port int, dnsAddr netip.AddrPort) (*Server, error) {
 	ip := dnsAddr.Addr().Unmap()
 	if !ip.Is4() {
 		return nil, fmt.Errorf("DNS resolver must be IPv4, got %v", dnsAddr)
+	}
+	if dnsAddr.Port() == 0 || ip.IsUnspecified() {
+		return nil, fmt.Errorf("bad DNS resolver %v: need a real address and port 1-65535", dnsAddr)
 	}
 	sel, err := NewSelector()
 	if err != nil {
@@ -70,7 +72,6 @@ func (s *Server) HandleEvent(fd int, ev uint32) {
 			case unix.EINTR, unix.ECONNABORTED:
 				continue
 			default:
-				log.Printf("accept: %v (pause %v)", err, acceptPause)
 				s.pauseAccept()
 				return
 			}
@@ -81,9 +82,13 @@ func (s *Server) HandleEvent(fd int, ev uint32) {
 
 func (s *Server) pauseAccept() {
 	s.sel.Remove(s.lfd)
+	s.resumeAccept()
+}
+
+func (s *Server) resumeAccept() {
 	s.sel.After(acceptPause, func() {
 		if err := s.sel.Add(s.lfd, evIn, s); err != nil {
-			log.Printf("re-add listener: %v", err)
+			s.resumeAccept()
 		}
 	})
 }

@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"log"
 	"time"
 
 	"SOCKS5_lab/server/socks5"
@@ -65,15 +64,34 @@ func (s *Server) newConn(fd int) {
 	c.update()
 }
 
+type progressMark struct {
+	state                    connState
+	c2r, r2c                 int
+	cEOF, rEOF, cShut, rShut bool
+}
+
+func (c *Conn) mark() progressMark {
+	return progressMark{c.state, c.c2r.size, c.r2c.size, c.cEOF, c.rEOF, c.cShut, c.rShut}
+}
+
 func (c *Conn) HandleEvent(fd int, ev uint32) {
 	if c.closed {
 		return
 	}
+	before := c.mark()
 	switch fd {
 	case c.cfd:
 		c.onClient(ev)
 	case c.rfd:
 		c.onRemote(ev)
+	}
+	if c.closed {
+		return
+	}
+	
+	if ev&evHup != 0 && c.mark() == before {
+		c.close()
+		return
 	}
 	c.update()
 }
@@ -149,7 +167,10 @@ func (c *Conn) flushClient() {
 		return
 	}
 	if c.state == stRelay && c.rEOF {
-		_ = unix.Shutdown(c.cfd, unix.SHUT_WR)
+		if err := unix.Shutdown(c.cfd, unix.SHUT_WR); err != nil {
+			c.close()
+			return
+		}
 		c.cShut = true
 		c.checkDone()
 	}
@@ -227,7 +248,6 @@ func (c *Conn) startResolve(name string) {
 	c.cancelTimer()
 	q, err := c.srv.dns.Resolve(name, c.onResolved)
 	if err != nil {
-		log.Printf("resolve %q: %v", name, err)
 		c.fail(socks5.RepHostUnreachable)
 		return
 	}
@@ -240,7 +260,6 @@ func (c *Conn) onResolved(ip [4]byte, err error) {
 		return
 	}
 	if err != nil {
-		log.Printf("resolve: %v", err)
 		c.fail(socks5.RepHostUnreachable)
 	} else {
 		c.startConnect(ip)
@@ -371,7 +390,10 @@ func (c *Conn) flushRemote() {
 		return
 	}
 	if c.cEOF && c.c2r.size == 0 {
-		_ = unix.Shutdown(c.rfd, unix.SHUT_WR)
+		if err := unix.Shutdown(c.rfd, unix.SHUT_WR); err != nil {
+			c.close()
+			return
+		}
 		c.rShut = true
 		c.checkDone()
 	}
@@ -429,7 +451,6 @@ func (c *Conn) setEvents(fd int, cur *uint32, want uint32) bool {
 		err = c.srv.sel.Modify(fd, want)
 	}
 	if err != nil {
-		log.Printf("epoll: %v", err)
 		c.close()
 		return false
 	}
