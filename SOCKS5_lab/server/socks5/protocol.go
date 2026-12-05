@@ -82,6 +82,9 @@ func ParseRequest(b []byte) (req Request, n int, err error) {
 	if b[0] != Version5 {
 		return req, 0, ErrBadVersion
 	}
+	if b[2] != 0x00 {
+		return req, 0, ErrMalformed
+	}
 	if b[1] != CmdConnect {
 		return req, 0, ErrCmdNotSupported
 	}

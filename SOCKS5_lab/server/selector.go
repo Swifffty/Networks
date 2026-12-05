@@ -18,11 +18,18 @@ type Handler interface {
 	HandleEvent(fd int, events uint32)
 }
 
+type registration struct {
+	fd int
+	h  Handler
+}
+
 type Selector struct {
-	epfd     int
-	handlers map[int]Handler
-	timers   timerHeap
-	events   []unix.EpollEvent
+	epfd   int
+	nextID int32
+	tokens map[int]int32
+	regs   map[int32]registration
+	timers timerHeap
+	events []unix.EpollEvent
 }
 
 func NewSelector() (*Selector, error) {
@@ -31,29 +38,40 @@ func NewSelector() (*Selector, error) {
 		return nil, err
 	}
 	return &Selector{
-		epfd:     epfd,
-		handlers: make(map[int]Handler),
-		events:   make([]unix.EpollEvent, 256),
+		epfd:   epfd,
+		tokens: make(map[int]int32),
+		regs:   make(map[int32]registration),
+		events: make([]unix.EpollEvent, 256),
 	}, nil
 }
 
 func (s *Selector) Add(fd int, events uint32, h Handler) error {
-	ev := unix.EpollEvent{Events: events, Fd: int32(fd)}
+	s.nextID++
+	id := s.nextID
+	ev := unix.EpollEvent{Events: events, Fd: id}
 	if err := unix.EpollCtl(s.epfd, unix.EPOLL_CTL_ADD, fd, &ev); err != nil {
 		return err
 	}
-	s.handlers[fd] = h
+	s.tokens[fd] = id
+	s.regs[id] = registration{fd: fd, h: h}
 	return nil
 }
 
 func (s *Selector) Modify(fd int, events uint32) error {
-	ev := unix.EpollEvent{Events: events, Fd: int32(fd)}
+	id, ok := s.tokens[fd]
+	if !ok {
+		return unix.ENOENT
+	}
+	ev := unix.EpollEvent{Events: events, Fd: id}
 	return unix.EpollCtl(s.epfd, unix.EPOLL_CTL_MOD, fd, &ev)
 }
 
 func (s *Selector) Remove(fd int) {
 	_ = unix.EpollCtl(s.epfd, unix.EPOLL_CTL_DEL, fd, nil)
-	delete(s.handlers, fd)
+	if id, ok := s.tokens[fd]; ok {
+		delete(s.regs, id)
+		delete(s.tokens, fd)
+	}
 }
 
 func (s *Selector) After(d time.Duration, fn func()) *Timer {
@@ -78,10 +96,11 @@ func (s *Selector) Run() error {
 			return err
 		}
 		for i := 0; i < n; i++ {
-			fd := int(s.events[i].Fd)
-			if h, ok := s.handlers[fd]; ok {
-				h.HandleEvent(fd, s.events[i].Events)
+			reg, ok := s.regs[s.events[i].Fd]
+			if !ok {
+				continue
 			}
+			reg.h.HandleEvent(reg.fd, s.events[i].Events)
 		}
 		s.runTimers()
 	}
