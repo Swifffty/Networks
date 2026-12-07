@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"SOCKS5_lab/server/socks5"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -24,6 +25,7 @@ const (
 	stConnecting
 	stRelay
 	stClosing
+	stUDP
 )
 
 type Conn struct {
@@ -49,6 +51,7 @@ type Conn struct {
 	port  uint16
 	dnsQ  *lookup
 	timer *Timer
+	udp   *udpAssoc
 }
 
 func (s *Server) newConn(fd int) {
@@ -88,7 +91,7 @@ func (c *Conn) HandleEvent(fd int, ev uint32) {
 	if c.closed {
 		return
 	}
-	
+
 	if ev&evHup != 0 && c.mark() == before {
 		c.close()
 		return
@@ -136,12 +139,14 @@ func (c *Conn) readClient() {
 		c.tryRequest()
 	case stRelay:
 		c.flushRemote()
+	case stUDP:
+		c.c2r.consume(c.c2r.size)
 	}
 }
 
 func (c *Conn) onClientEOF() {
 	switch c.state {
-	case stGreeting, stRequest, stClosing:
+	case stGreeting, stRequest, stClosing, stUDP:
 		c.close()
 	case stResolving, stConnecting:
 		c.cEOF = true
@@ -219,11 +224,14 @@ func (c *Conn) tryRequest() {
 	}
 	c.c2r.consume(used)
 	c.port = req.Port
-	if req.Atyp == socks5.AtypIPv4 {
+	switch {
+	case req.Cmd == socks5.CmdUDPAssociate:
+		c.startUDP(req.Port)
+	case req.Atyp == socks5.AtypIPv4:
 		c.startConnect(req.IP)
-		return
+	default:
+		c.startResolve(req.Domain)
 	}
-	c.startResolve(req.Domain)
 }
 
 func (c *Conn) fail(rep byte) {
@@ -349,6 +357,8 @@ func (c *Conn) onRemote(ev uint32) {
 	switch c.state {
 	case stConnecting:
 		c.finishConnect()
+	case stUDP:
+		c.onUDP(ev)
 	case stRelay:
 		if ev&evErr != 0 {
 			c.close()
@@ -426,6 +436,8 @@ func (c *Conn) update() {
 	switch c.state {
 	case stConnecting:
 		want = evOut
+	case stUDP:
+		want = evIn
 	case stRelay:
 		if !c.rEOF && c.r2c.free() > 0 {
 			want |= evIn
@@ -489,6 +501,7 @@ func (c *Conn) close() {
 	c.closed = true
 	c.cancelTimer()
 	c.cancelLookup()
+	c.cancelUDP()
 	c.closeRemote()
 	if c.cfd >= 0 {
 		if c.cEv != 0 {

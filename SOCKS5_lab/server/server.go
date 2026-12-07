@@ -14,6 +14,9 @@ type Server struct {
 	sel *Selector
 	lfd int
 	dns *resolver
+
+	udpIn  []byte
+	udpOut []byte
 }
 
 func New(port int, dnsAddr netip.AddrPort) (*Server, error) {
@@ -50,7 +53,13 @@ func New(port int, dnsAddr netip.AddrPort) (*Server, error) {
 		return nil, err
 	}
 
-	s := &Server{sel: sel, lfd: lfd, dns: dns}
+	s := &Server{
+		sel:    sel,
+		lfd:    lfd,
+		dns:    dns,
+		udpIn:  make([]byte, 64*1024),
+		udpOut: make([]byte, 0, 64*1024+32),
+	}
 	if err := sel.Add(lfd, evIn, s); err != nil {
 		unix.Close(lfd)
 		return nil, err

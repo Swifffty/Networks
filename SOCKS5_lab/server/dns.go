@@ -104,8 +104,6 @@ func readName(msg []byte, off int) (string, int, error) {
 	}
 }
 
-// parseResponse разбирает ответ на запрос A-записи для имени name
-// (name - в нижнем регистре, без точки на конце).
 func parseResponse(msg []byte, name string) ([4]byte, error) {
 	var ip [4]byte
 	if len(msg) < 12 {
@@ -119,7 +117,6 @@ func parseResponse(msg []byte, name string) ([4]byte, error) {
 		return ip, errDNSIgnore
 	}
 
-	// #8: разбираем вопрос и сравниваем по смыслу, а не побайтово
 	qname, off, err := readName(msg, 12)
 	if err != nil || off+4 > len(msg) {
 		return ip, errDNSIgnore
@@ -135,8 +132,6 @@ func parseResponse(msg []byte, name string) ([4]byte, error) {
 		return ip, errDNSFailed
 	}
 
-	// #7: берём A-запись только если её владелец - имя, которое мы сейчас ищем.
-	// При CNAME переходим на его цель.
 	cur := name
 	an := int(binary.BigEndian.Uint16(msg[6:8]))
 	for i := 0; i < an; i++ {
@@ -157,13 +152,13 @@ func parseResponse(msg []byte, name string) ([4]byte, error) {
 			continue
 		}
 		switch {
-		case typ == 5: // CNAME
+		case typ == 5:
 			target, _, err := readName(msg, rdata)
 			if err != nil {
 				return ip, errDNSFailed
 			}
 			cur = target
-		case typ == 1 && rdlen == 4: // A
+		case typ == 1 && rdlen == 4:
 			copy(ip[:], msg[rdata:rdata+4])
 			return ip, nil
 		}
@@ -229,9 +224,6 @@ func (r *resolver) Resolve(name string, cb func([4]byte, error)) (*lookup, error
 	return l, nil
 }
 
-// allocID выбирает свободный id: случайная стартовая точка и линейный перебор от неё.
-// Итераций не больше 65536, а pending ограничен dnsMaxPending (< 65536),
-// поэтому свободный id находится всегда.
 func (r *resolver) allocID(l *lookup) bool {
 	id := uint16(rand.Uint32())
 	for i := 0; i < 1<<16; i++ {
@@ -251,9 +243,6 @@ func (r *resolver) Cancel(l *lookup) {
 	}
 }
 
-// #9: попытка засчитывается и таймер ставится только если запрос реально ушёл.
-// Если Sendto упал - возвращаем ошибку, и вызывающий сразу завершает запрос
-// вместо того, чтобы ждать таймаутов впустую.
 func (r *resolver) send(l *lookup) error {
 	err := unix.Sendto(r.fd, l.query, 0, r.server)
 	for err == unix.EINTR {
