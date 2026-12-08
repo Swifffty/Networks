@@ -132,7 +132,8 @@ func parseResponse(msg []byte, name string) ([4]byte, error) {
 		return ip, errDNSFailed
 	}
 
-	cur := name
+	cnames := make(map[string]string)
+	addresses := make(map[string][4]byte)
 	an := int(binary.BigEndian.Uint16(msg[6:8]))
 	for i := 0; i < an; i++ {
 		owner, next, err := readName(msg, off)
@@ -148,20 +149,63 @@ func parseResponse(msg []byte, name string) ([4]byte, error) {
 		}
 		off = rdata + rdlen
 
-		if class != 1 || owner != cur {
+		if class != 1 {
 			continue
 		}
 		switch {
 		case typ == 5:
-			target, _, err := readName(msg, rdata)
-			if err != nil {
+			target, end, err := readName(msg, rdata)
+			if err != nil || end != rdata+rdlen {
 				return ip, errDNSFailed
 			}
-			cur = target
-		case typ == 1 && rdlen == 4:
-			copy(ip[:], msg[rdata:rdata+4])
-			return ip, nil
+			if old, ok := cnames[owner]; ok && old != target {
+				return ip, errDNSFailed
+			}
+			cnames[owner] = target
+		case typ == 1:
+			if rdlen != 4 {
+				return ip, errDNSFailed
+			}
+			if _, ok := addresses[owner]; !ok {
+				var addr [4]byte
+				copy(addr[:], msg[rdata:rdata+4])
+				addresses[owner] = addr
+			}
 		}
+	}
+	for owner := range cnames {
+		if _, ok := addresses[owner]; ok {
+			return ip, errDNSFailed
+		}
+	}
+	done := make(map[string]bool)
+	for owner := range cnames {
+		path := make(map[string]bool)
+		for cur := owner; !done[cur]; {
+			if path[cur] {
+				return ip, errDNSFailed
+			}
+			target, ok := cnames[cur]
+			if !ok {
+				break
+			}
+			path[cur] = true
+			cur = target
+		}
+		for cur := range path {
+			done[cur] = true
+		}
+	}
+	cur := name
+	for {
+		target, ok := cnames[cur]
+		if !ok {
+			break
+		}
+		cur = target
+	}
+	if addr, ok := addresses[cur]; ok {
+		return addr, nil
 	}
 	return ip, errDNSFailed
 }
@@ -180,6 +224,7 @@ type resolver struct {
 	fd      int
 	server  *unix.SockaddrInet4
 	pending map[uint16]*lookup
+	waiting map[uint16]*lookup
 	buf     []byte
 }
 
@@ -193,6 +238,7 @@ func newResolver(sel *Selector, server netip.AddrPort) (*resolver, error) {
 		fd:      fd,
 		server:  &unix.SockaddrInet4{Port: int(server.Port()), Addr: server.Addr().As4()},
 		pending: make(map[uint16]*lookup),
+		waiting: make(map[uint16]*lookup),
 		buf:     make([]byte, 4096),
 	}
 	if err := sel.Add(fd, evIn, r); err != nil {
@@ -239,7 +285,18 @@ func (r *resolver) allocID(l *lookup) bool {
 func (r *resolver) Cancel(l *lookup) {
 	if r.pending[l.id] == l {
 		delete(r.pending, l.id)
+		r.unqueue(l)
 		r.sel.Cancel(l.timer)
+	}
+}
+
+func (r *resolver) unqueue(l *lookup) {
+	if r.waiting[l.id] != l {
+		return
+	}
+	delete(r.waiting, l.id)
+	if len(r.waiting) == 0 {
+		_ = r.sel.Modify(r.fd, evIn)
 	}
 }
 
@@ -248,9 +305,29 @@ func (r *resolver) send(l *lookup) error {
 	for err == unix.EINTR {
 		err = unix.Sendto(r.fd, l.query, 0, r.server)
 	}
+	if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+		if r.waiting[l.id] == l {
+			return nil
+		}
+		if len(r.waiting) == 0 {
+			if err := r.sel.Modify(r.fd, evIn|evOut); err != nil {
+				return err
+			}
+		}
+		r.waiting[l.id] = l
+		l.timer = r.sel.After(dnsTimeout, func() {
+			if r.pending[l.id] == l {
+				r.Cancel(l)
+				l.cb([4]byte{}, errDNSTimeout)
+			}
+		})
+		return nil
+	}
 	if err != nil {
 		return err
 	}
+	r.unqueue(l)
+	r.sel.Cancel(l.timer)
 	l.attempts++
 	l.timer = r.sel.After(dnsTimeout, func() {
 		r.onTimeout(l)
@@ -274,6 +351,25 @@ func (r *resolver) onTimeout(l *lookup) {
 }
 
 func (r *resolver) HandleEvent(fd int, ev uint32) {
+	if ev&evOut != 0 {
+		n := 0
+		for _, l := range r.waiting {
+			if n == 64 {
+				break
+			}
+			n++
+			if err := r.send(l); err != nil {
+				r.Cancel(l)
+				l.cb([4]byte{}, errDNSFailed)
+			}
+			if r.waiting[l.id] == l {
+				break
+			}
+		}
+	}
+	if ev&(evIn|evErr|evHup) == 0 {
+		return
+	}
 	for i := 0; i < 64; i++ {
 		n, from, err := unix.Recvfrom(r.fd, r.buf, 0)
 		if err != nil {
@@ -299,7 +395,6 @@ func (r *resolver) handlePacket(msg []byte, from unix.Sockaddr) {
 	if err == errDNSIgnore {
 		return
 	}
-	delete(r.pending, l.id)
-	r.sel.Cancel(l.timer)
+	r.Cancel(l)
 	l.cb(ip, err)
 }

@@ -44,14 +44,18 @@ type Conn struct {
 	rEOF  bool
 	cShut bool
 	rShut bool
+	cHup  bool
+	rHup  bool
 
 	flushThenClose bool
 	closed         bool
 
-	port  uint16
-	dnsQ  *lookup
-	timer *Timer
-	udp   *udpAssoc
+	port   uint16
+	dnsQ   *lookup
+	timer  *Timer
+	cRetry *Timer
+	rRetry *Timer
+	udp    *udpAssoc
 }
 
 func (s *Server) newConn(fd int) {
@@ -67,39 +71,43 @@ func (s *Server) newConn(fd int) {
 	c.update()
 }
 
-type progressMark struct {
-	state                    connState
-	c2r, r2c                 int
-	cEOF, rEOF, cShut, rShut bool
-}
-
-func (c *Conn) mark() progressMark {
-	return progressMark{c.state, c.c2r.size, c.r2c.size, c.cEOF, c.rEOF, c.cShut, c.rShut}
-}
-
 func (c *Conn) HandleEvent(fd int, ev uint32) {
 	if c.closed {
 		return
 	}
-	before := c.mark()
 	switch fd {
 	case c.cfd:
 		c.onClient(ev)
 	case c.rfd:
 		c.onRemote(ev)
 	}
-	if c.closed {
-		return
-	}
-
-	if ev&evHup != 0 && c.mark() == before {
-		c.close()
-		return
+	if !c.closed && ev&evHup != 0 {
+		if fd == c.cfd && c.r2c.size > 0 && !c.cShut {
+			c.pauseHup(fd, &c.cRetry)
+		}
+		if fd == c.rfd && c.state == stRelay && c.c2r.size > 0 && !c.rShut {
+			c.pauseHup(fd, &c.rRetry)
+		}
 	}
 	c.update()
 }
 
+func (c *Conn) pauseHup(fd int, retry **Timer) {
+	if *retry != nil {
+		return
+	}
+	*retry = c.srv.sel.After(10*time.Millisecond, func() {
+		*retry = nil
+		if !c.closed {
+			c.HandleEvent(fd, evHup)
+		}
+	})
+}
+
 func (c *Conn) onClient(ev uint32) {
+	if ev&evHup != 0 {
+		c.cHup = true
+	}
 	if ev&evErr != 0 {
 		c.close()
 		return
@@ -161,6 +169,13 @@ func (c *Conn) flushClient() {
 		return
 	}
 	if err := writeFrom(c.cfd, c.r2c); err != nil {
+		if c.cHup && c.state == stRelay {
+			c.cShut = true
+			c.rEOF = true
+			c.r2c.consume(c.r2c.size)
+			c.checkDone()
+			return
+		}
 		c.close()
 		return
 	}
@@ -172,7 +187,7 @@ func (c *Conn) flushClient() {
 		return
 	}
 	if c.state == stRelay && c.rEOF {
-		if err := unix.Shutdown(c.cfd, unix.SHUT_WR); err != nil {
+		if err := unix.Shutdown(c.cfd, unix.SHUT_WR); err != nil && err != unix.ENOTCONN {
 			c.close()
 			return
 		}
@@ -354,6 +369,9 @@ func repFromErr(err error) byte {
 }
 
 func (c *Conn) onRemote(ev uint32) {
+	if ev&evHup != 0 && c.state != stUDP {
+		c.rHup = true
+	}
 	switch c.state {
 	case stConnecting:
 		c.finishConnect()
@@ -396,11 +414,18 @@ func (c *Conn) flushRemote() {
 		return
 	}
 	if err := writeFrom(c.rfd, c.c2r); err != nil {
+		if c.rHup {
+			c.rShut = true
+			c.cEOF = true
+			c.c2r.consume(c.c2r.size)
+			c.checkDone()
+			return
+		}
 		c.close()
 		return
 	}
 	if c.cEOF && c.c2r.size == 0 {
-		if err := unix.Shutdown(c.rfd, unix.SHUT_WR); err != nil {
+		if err := unix.Shutdown(c.rfd, unix.SHUT_WR); err != nil && err != unix.ENOTCONN {
 			c.close()
 			return
 		}
@@ -426,6 +451,9 @@ func (c *Conn) update() {
 	if c.r2c.size > 0 && !c.cShut {
 		want |= evOut
 	}
+	if c.cRetry != nil {
+		want = 0
+	}
 	if !c.setEvents(c.cfd, &c.cEv, want) {
 		return
 	}
@@ -445,6 +473,9 @@ func (c *Conn) update() {
 		if !c.rShut && c.c2r.size > 0 {
 			want |= evOut
 		}
+	}
+	if c.rRetry != nil {
+		want = 0
 	}
 	c.setEvents(c.rfd, &c.rEv, want)
 }
@@ -483,6 +514,8 @@ func (c *Conn) cancelTimer() {
 }
 
 func (c *Conn) closeRemote() {
+	c.srv.sel.Cancel(c.rRetry)
+	c.rRetry = nil
 	if c.rfd < 0 {
 		return
 	}
@@ -499,6 +532,8 @@ func (c *Conn) close() {
 		return
 	}
 	c.closed = true
+	c.srv.sel.Cancel(c.cRetry)
+	c.cRetry = nil
 	c.cancelTimer()
 	c.cancelLookup()
 	c.cancelUDP()
