@@ -57,9 +57,9 @@ func (e *Engine) receive(m *p.GameMessage, from netip.AddrPort, multicast bool) 
 		if d == nil || from != addrOf(d) || m.GetSenderId() != d.ID || m.GetReceiverId() != e.id || e.state == nil {
 			return
 		}
-		validRole := r != nil && r.SenderRole != nil && r.GetSenderRole() == p.NodeRole_MASTER && (r.ReceiverRole == nil || r.GetReceiverRole() == p.NodeRole_DEPUTY) && r.GetStateOrder() > e.state.Order
+		validRole := r != nil && r.SenderRole != nil && r.GetSenderRole() == p.NodeRole_MASTER && (r.ReceiverRole == nil || r.GetReceiverRole() == p.NodeRole_DEPUTY) && r.GetStateOrder() > e.state.Order && r.GetStateOrder() >= e.roleOrder
 		gs := m.GetState().GetState()
-		validState := gs != nil && gs.GetStateOrder() > e.state.Order && e.basicState(gs, d.ID, e.id, from)
+		validState := gs != nil && gs.GetStateOrder() > e.state.Order && gs.GetStateOrder() >= e.roleOrder && e.basicState(gs, d.ID, e.id, from)
 		if validState {
 			_, err := e.decode(gs, d.ID, from)
 			validState = err == nil
@@ -172,7 +172,7 @@ func (e *Engine) receiveMaster(m *p.GameMessage, from netip.AddrPort) {
 		if e.phase != "active" || !e.controlRoom(from) {
 			return
 		}
-		if len(e.state.Players) >= game.MaxParticipants || e.state.NextPlayerID == math.MaxInt32 {
+		if !e.canAddPlayer() {
 			e.reject(from, m, "Game is full", 0)
 			return
 		}
@@ -290,6 +290,9 @@ func (e *Engine) receiveClient(m *p.GameMessage, from netip.AddrPort) {
 		}
 		e.touch(from)
 		e.respond(from, m, e.ack(m, m.GetSenderId()))
+		if gs.GetStateOrder() < e.roleOrder {
+			return
+		}
 		if e.joined && e.cfgKnown {
 			e.applyState(m)
 		} else if e.buffered == nil || gs.GetStateOrder() > e.buffered.GetState().GetState().GetStateOrder() {
@@ -338,10 +341,13 @@ func (e *Engine) receiveClient(m *p.GameMessage, from netip.AddrPort) {
 		if r.GetStateOrder() < e.roleOrder {
 			return
 		}
+		e.roleOrder = r.GetStateOrder()
+		if e.buffered != nil && e.buffered.GetState().GetState().GetStateOrder() < e.roleOrder {
+			e.buffered = nil
+		}
 		if assign {
 			e.roleHint = true
 			e.waitingRole = p.NodeRole_DEPUTY
-			e.roleOrder = r.GetStateOrder()
 		} else if transfer {
 			e.promote()
 		}
@@ -397,26 +403,23 @@ func (e *Engine) basicState(gs *p.GameState, masterID, ownID int32, from netip.A
 
 
 func (e *Engine) checkOwnEndpoint(v *p.GamePlayer, from netip.AddrPort) bool {
-	if !from.Addr().IsPrivate() && !from.Addr().IsLoopback() {
-		return true
-	}
-	if v.GetPort() != int32(e.conn.LocalAddr().(*net.UDPAddr).Port) {
+	local := e.conn.LocalAddr().(*net.UDPAddr)
+	if v.GetPort() != int32(local.Port) {
 		return false
 	}
-	if from.Addr().IsLoopback() {
-		return netip.MustParseAddr(v.GetIpAddress()).IsLoopback()
+	addr, err := netip.ParseAddr(v.GetIpAddress())
+	if err != nil || !addr.Is4() {
+		return false
 	}
-	addrs, err := net.InterfaceAddrs()
+	if !local.IP.IsUnspecified() {
+		return local.AddrPort().Addr().Unmap() == addr
+	}
+	c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(from))
 	if err != nil {
 		return false
 	}
-	for _, a := range addrs {
-		ip, _, _ := net.ParseCIDR(a.String())
-		if ip != nil && ip.String() == v.GetIpAddress() {
-			return true
-		}
-	}
-	return false
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap() == addr
 }
 func (e *Engine) decode(gs *p.GameState, masterID int32, from netip.AddrPort) (*wire.Snapshot, error) {
 	s, err := wire.DecodeState(gs, e.cfg)
@@ -443,7 +446,7 @@ func (e *Engine) applyBuffered() {
 }
 func (e *Engine) applyState(m *p.GameMessage) {
 	gs := m.GetState().GetState()
-	if e.state != nil && gs.GetStateOrder() <= e.state.Order {
+	if gs.GetStateOrder() < e.roleOrder || (e.state != nil && gs.GetStateOrder() <= e.state.Order) {
 		return
 	}
 	s, err := e.decode(gs, e.masterID, e.master)
@@ -481,7 +484,6 @@ func (e *Engine) switchMaster(addr netip.AddrPort, id int32) {
 	}
 	e.awaitingMaster = true
 	e.roleHint = false
-	e.roleOrder = -1
 	e.master = addr
 	e.masterID = id
 	delete(e.peers, old)
@@ -513,6 +515,9 @@ func (e *Engine) promote() {
 	if e.state == nil || e.state.Order == math.MaxInt32 {
 		e.finish("Не удалось продолжить игру")
 		return
+	}
+	if e.state.Order < e.roleOrder-1 {
+		e.state.Order = e.roleOrder - 1
 	}
 	oldID := e.masterID
 	e.previousMaster = e.master

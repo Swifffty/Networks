@@ -22,13 +22,13 @@ func interfaces() []iface {
 	var out []iface
 	all, _ := net.Interfaces()
 	for _, i := range all {
-		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagMulticast == 0 {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagMulticast == 0 || i.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		addrs, _ := i.Addrs()
 		for _, a := range addrs {
 			ip, _, _ := net.ParseCIDR(a.String())
-			if v := ip.To4(); v != nil {
+			if v := ip.To4(); v != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
 				out = append(out, iface{i.Index, [4]byte(v)})
 				break
 			}

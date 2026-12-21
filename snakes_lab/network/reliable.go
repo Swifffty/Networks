@@ -9,12 +9,12 @@ import (
 )
 
 const (
-	windowSize   int64 = 1024
-	maxEndpoints       = 128
-	maxPending         = 64
-	maxBacklog         = 1024
-	repeatEvery        = 100 * time.Millisecond
-	timeout            = time.Second
+	windowSize       int64 = 1024
+	maxEndpoints           = 128
+	maxPending             = 64
+	backlogHighWater       = 1024
+	repeatEvery            = 100 * time.Millisecond
+	timeout                = time.Second
 )
 
 type replay struct {
@@ -66,7 +66,6 @@ func (e *Engine) resetOutgoing() {
 	e.pending = make(map[pendingKey]*pending)
 	e.waiting = make(map[pendingKey]*pending)
 	e.highest = make(map[netip.AddrPort]int64)
-	e.queueFailure = false
 }
 func (e *Engine) dropOutgoing(to netip.AddrPort) {
 	for _, q := range []map[pendingKey]*pending{e.pending, e.waiting} {
@@ -101,7 +100,7 @@ func (e *Engine) queueCounts(to netip.AddrPort) (int, int) {
 func (e *Engine) controlRoom(to netip.AddrPort) bool {
 	n, w := e.queueCounts(to)
 
-	return w < maxBacklog-8 && n+w < maxPending+maxBacklog-8
+	return w < backlogHighWater-8 && n+w < maxPending+backlogHighWater-8
 }
 func supersedes(m, old *p.GameMessage) bool {
 	return (m.GetState() != nil && old.GetState() != nil) || (m.GetSteer() != nil && old.GetSteer() != nil)
@@ -128,11 +127,6 @@ func (e *Engine) reliable(m *p.GameMessage, to netip.AddrPort) bool {
 		}
 	}
 	n, w := e.queueCounts(to)
-	if w >= maxBacklog {
-
-		e.queueFailure = true
-		return false
-	}
 	q := &pending{m: m, to: to, started: time.Now()}
 	if n < maxPending && w == 0 {
 		e.pending[k] = q

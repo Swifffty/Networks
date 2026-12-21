@@ -29,6 +29,9 @@ func localAddress(addr netip.Addr) bool {
 }
 
 func (e *Engine) catalogue(m *p.GameMessage, from netip.AddrPort) {
+	if from.Addr().IsLoopback() {
+		return
+	}
 	if from == e.course {
 		e.courseSeen = time.Now()
 	}
@@ -73,22 +76,13 @@ func (e *Engine) catalogue(m *p.GameMessage, from netip.AddrPort) {
 		if !valid || n < 1 || n > game.MaxParticipants || playing > game.MaxSnakes || masters != 1 || (n == 1 && deputies != 0) || (n > 1 && deputies != 1) {
 			continue
 		}
-		endpoint := from
-		if from != e.course && localAddress(from.Addr()) {
-			endpoint = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), from.Port())
-		}
-		key := a.GetGameName() + " @ " + endpoint.String()
-		addr := from
-
-		if g, ok := e.catalog[key]; ok && from != e.course && localAddress(from.Addr()) && localAddress(g.addr.Addr()) {
-			addr = g.addr
-		}
+		key := a.GetGameName() + " @ " + from.String()
 		source := "Локальная сеть"
 		if from == e.course {
 			source = "Сервер курса"
 		}
 		if _, ok := e.catalog[key]; ok || len(e.catalog) < maxCatalog {
-			e.catalog[key] = Entry{Key: key, Name: a.GetGameName(), Endpoint: addr.String(), Source: source, Config: cfg, Players: n, Snakes: playing, CanJoin: a.GetCanJoin() && n < game.MaxParticipants && playing < game.MaxSnakes, seen: time.Now(), addr: addr}
+			e.catalog[key] = Entry{Key: key, Name: a.GetGameName(), Endpoint: from.String(), Source: source, Config: cfg, Players: n, Snakes: playing, CanJoin: a.GetCanJoin() && n < game.MaxParticipants && playing < game.MaxSnakes, seen: time.Now(), addr: from}
 		}
 		if e.phase == "joining" && from == e.master && a.GetGameName() == e.name && !e.cfgKnown {
 			e.cfg = cfg
@@ -101,7 +95,7 @@ func (e *Engine) announce(to netip.AddrPort) bool {
 	if e.state == nil || !e.masterMode {
 		return false
 	}
-	a := &p.GameAnnouncement{Players: wire.EncodePlayers(e.state.Players, e.id), Config: wire.ConfigToProto(e.cfg), CanJoin: proto.Bool(len(e.state.Players) < game.MaxParticipants && e.world.CanPlaceSnake()), GameName: proto.String(e.name)}
+	a := &p.GameAnnouncement{Players: wire.EncodePlayers(e.state.Players, e.id), Config: wire.ConfigToProto(e.cfg), CanJoin: proto.Bool(e.canAddPlayer() && e.world.CanPlaceSnake()), GameName: proto.String(e.name)}
 	m := e.messageFor(&p.GameMessage_AnnouncementMsg{Games: []*p.GameAnnouncement{a}}, 0)
 	if to.IsValid() {
 		return e.write(m, to)
@@ -128,10 +122,6 @@ func (e *Engine) timers(now time.Time) {
 		if now.Sub(g.seen) >= 3*time.Second {
 			delete(e.catalog, k)
 		}
-	}
-	if e.queueFailure {
-		e.finish("Переполнена очередь управляющих сообщений")
-		return
 	}
 	if (e.phase == "idle" || e.phase == "recovering") && now.Sub(e.lastDiscover) >= time.Second {
 		e.discover(e.course)

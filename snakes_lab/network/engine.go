@@ -1,5 +1,3 @@
-
-
 package network
 
 import (
@@ -12,10 +10,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/proto"
 	"snakes_lab/game"
 	p "snakes_lab/protocol"
 	"snakes_lab/wire"
+
+	"google.golang.org/protobuf/proto"
 )
 
 const CourseHost = "snakes.ippolitov.me"
@@ -95,7 +94,6 @@ type Engine struct {
 	previousMaster                                       netip.AddrPort
 	previousMasterID                                     int32
 	highest                                              map[netip.AddrPort]int64
-	queueFailure                                         bool
 	antiCollision                                        bool
 	antiDirection                                        game.Dir
 	antiHead                                             game.Point
@@ -546,6 +544,9 @@ func (e *Engine) action(a Action) {
 			}
 		}
 	}
+}
+func (e *Engine) canAddPlayer() bool {
+	return e.state != nil && len(e.state.Players) < game.MaxParticipants && e.state.NextPlayerID > 0 && e.state.NextPlayerID < math.MaxInt32
 }
 func (e *Engine) create(a Action) {
 	e.name = a.Name
