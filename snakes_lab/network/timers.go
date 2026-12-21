@@ -257,7 +257,11 @@ func (e *Engine) timers(now time.Time) {
 			return
 		}
 		if e.isDeputy() {
-			e.promote()
+			if e.readyToPromote() {
+				e.promote()
+			} else if q == nil || now.Sub(q.lastSeen) >= 2*timeout {
+				e.finish("Нет актуального снимка для передачи управления")
+			}
 			return
 		}
 		d := e.deputy()

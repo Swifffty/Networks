@@ -1,18 +1,22 @@
 package network
 
 import (
+	"math"
 	"net/netip"
-	p "snakes_lab/protocol"
-	"snakes_lab/wire"
 	"sort"
 	"time"
+
+	"google.golang.org/protobuf/proto"
+	p "snakes_lab/protocol"
+	"snakes_lab/wire"
 )
 
 const (
 	windowSize       int64 = 1024
 	maxEndpoints           = 128
 	maxPending             = 64
-	backlogHighWater       = 1024
+	maxWaiting             = 1024
+	reservedSlots          = 8
 	repeatEvery            = 100 * time.Millisecond
 	timeout                = time.Second
 )
@@ -61,7 +65,6 @@ type peer struct {
 	steerSeq, statusSeq int64
 }
 
-
 func (e *Engine) resetOutgoing() {
 	e.pending = make(map[pendingKey]*pending)
 	e.waiting = make(map[pendingKey]*pending)
@@ -98,14 +101,12 @@ func (e *Engine) queueCounts(to netip.AddrPort) (int, int) {
 	return n, w
 }
 func (e *Engine) controlRoom(to netip.AddrPort) bool {
-	n, w := e.queueCounts(to)
-
-	return w < backlogHighWater-8 && n+w < maxPending+backlogHighWater-8
+	_, w := e.queueCounts(to)
+	return w < maxWaiting-reservedSlots
 }
 func supersedes(m, old *p.GameMessage) bool {
 	return (m.GetState() != nil && old.GetState() != nil) || (m.GetSteer() != nil && old.GetSteer() != nil)
 }
-
 
 func (e *Engine) reliable(m *p.GameMessage, to netip.AddrPort) bool {
 	if m == nil || !to.IsValid() {
@@ -127,16 +128,28 @@ func (e *Engine) reliable(m *p.GameMessage, to netip.AddrPort) bool {
 		}
 	}
 	n, w := e.queueCounts(to)
-	q := &pending{m: m, to: to, started: time.Now()}
-	if n < maxPending && w == 0 {
+	q := &pending{m: m, to: to}
+	if n < sendLimit(m) && (w == 0 || m.GetError() == nil) {
 		e.pending[k] = q
 		e.sendPending(q, time.Now())
 	} else {
+		if w >= maxWaiting || (m.GetError() != nil && w >= maxWaiting-reservedSlots) {
+			return false
+		}
 		e.waiting[k] = q
 	}
 	return e.outgoing(k) != nil
 }
+func sendLimit(m *p.GameMessage) int {
+	if m.GetError() != nil {
+		return maxPending - reservedSlots
+	}
+	return maxPending
+}
 func (e *Engine) sendPending(q *pending, now time.Time) {
+	if q.started.IsZero() {
+		q.started = now
+	}
 	q.sent = now
 	if e.write(q.m, q.to) {
 		q.transmitted = true
@@ -150,52 +163,62 @@ func orderedKeys(q map[pendingKey]*pending) []pendingKey {
 	sort.Slice(keys, func(i, j int) bool { return keys[i].seq < keys[j].seq })
 	return keys
 }
-func (e *Engine) expired(k pendingKey, q *pending, now time.Time) bool {
-	if e.masterMode && e.peers[k.to] == nil && q.m.GetError() != nil && now.Sub(q.started) >= timeout {
+func (e *Engine) refreshPending(queue map[pendingKey]*pending, k pendingKey, now time.Time) bool {
+	q := queue[k]
+	if q == nil {
+		return false
+	}
+	if e.masterMode && e.peers[k.to] == nil && q.m.GetError() != nil && !q.started.IsZero() && now.Sub(q.started) >= timeout {
+		delete(queue, k)
+		return false
+	}
+	if e.highest[k.to]-k.seq < windowSize {
 		return true
 	}
-	return e.highest[k.to]-k.seq >= windowSize
-}
-
-
-func (e *Engine) recoverExpired(k pendingKey, q *pending, now time.Time) {
-	if e.highest[k.to]-k.seq < windowSize {
-		return
-	}
-	switch {
-	case q.m.GetJoin() != nil && e.phase == "joining" && !e.joined:
-		e.joinRequest = e.messageFor(q.m.GetJoin(), 0)
-		e.reliable(e.joinRequest, k.to)
-	case q.m.GetPlayerStatusChange() != nil && e.phase == "active" && e.statusWaiting && e.statusRequest == k.seq:
-		if v := e.player(e.id); v != nil && v.Status == e.statusDesired {
-			e.statusWaiting = false
-			return
+	if q.m.GetPlayerStatusChange() != nil {
+		if !e.statusWaiting || e.statusRequest != k.seq || e.phase != "active" {
+			delete(queue, k)
+			return false
 		}
-		m := e.messageFor(q.m.GetPlayerStatusChange(), e.masterID)
-		if e.reliable(m, k.to) {
-			e.statusRequest = m.GetMsgSeq()
+		if v := e.player(e.id); v != nil && v.Status == e.statusDesired {
+			delete(queue, k)
+			e.statusWaiting = false
+			return false
+		}
+	}
+	if e.seq == math.MaxInt64 {
+		e.finish("Исчерпан счётчик сообщений")
+		return false
+	}
+	delete(queue, k)
+	e.seq++
+	q.m.MsgSeq = proto.Int64(e.seq)
+	q.sent = time.Time{}
+	q.transmitted = false
+	queue[pendingKey{k.to, e.seq}] = q
+	if k.to == e.master {
+		if q.m.GetJoin() != nil {
+			e.joinRequest = q.m
+		}
+		if q.m.GetPlayerStatusChange() != nil && e.statusRequest == k.seq {
+			e.statusRequest = e.seq
 			e.statusSince = now
 			e.statusAck = false
 		}
-	case q.m.GetLeave() != nil && !e.masterMode:
-		e.finish("")
-	case e.masterMode && e.phase == "active" && q.m.GetNodeRoleChange() != nil:
-
-		if v := e.byAddr(k.to); v != nil {
-			e.stateTo(v)
+		if q.m.GetLeave() != nil && e.leaveRequest == k.seq {
+			e.leaveRequest = e.seq
 		}
 	}
+	if e.handoffStage != 0 && k.to == e.handoffPeer && e.handoffSeq == k.seq {
+		e.handoffSeq = e.seq
+	}
+	return false
 }
 func (e *Engine) retryPending(now time.Time) {
 
 	for _, qmap := range []map[pendingKey]*pending{e.pending, e.waiting} {
 		for _, k := range orderedKeys(qmap) {
-			q := qmap[k]
-			if q == nil || !e.expired(k, q, now) {
-				continue
-			}
-			delete(qmap, k)
-			e.recoverExpired(k, q, now)
+			e.refreshPending(qmap, k, now)
 			if e.phase == "idle" {
 				return
 			}
@@ -207,7 +230,7 @@ func (e *Engine) retryPending(now time.Time) {
 	}
 	for _, k := range orderedKeys(e.waiting) {
 		q := e.waiting[k]
-		if q == nil || counts[k.to] >= maxPending {
+		if q == nil || counts[k.to] >= sendLimit(q.m) {
 			continue
 		}
 		delete(e.waiting, k)
@@ -223,9 +246,7 @@ func (e *Engine) retryPending(now time.Time) {
 		if q == nil {
 			continue
 		}
-		if e.expired(k, q, now) {
-			delete(e.pending, k)
-			e.recoverExpired(k, q, now)
+		if !e.refreshPending(e.pending, k, now) {
 			if e.phase == "idle" {
 				return
 			}

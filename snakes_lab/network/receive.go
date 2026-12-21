@@ -166,7 +166,9 @@ func (e *Engine) receiveMaster(m *p.GameMessage, from netip.AddrPort) {
 		if v := e.byAddr(from); v != nil {
 			e.touch(from)
 			e.respond(from, m, e.ack(m, v.ID))
-			e.stateTo(v)
+			if e.phase == "active" {
+				e.stateTo(v)
+			}
 			return
 		}
 		if e.phase != "active" || !e.controlRoom(from) {
@@ -330,8 +332,10 @@ func (e *Engine) receiveClient(m *p.GameMessage, from netip.AddrPort) {
 		if !assign && !transfer && !announce {
 			return
 		}
-		if transfer && (e.state == nil || (!e.isDeputy())) {
-			return
+		if transfer {
+			if e.phase != "active" || !e.readyToPromote() || r.GetStateOrder() != e.state.Order+1 {
+				return
+			}
 		}
 		e.touch(from)
 		e.respond(from, m, e.ack(m, m.GetSenderId()))
@@ -341,6 +345,10 @@ func (e *Engine) receiveClient(m *p.GameMessage, from netip.AddrPort) {
 		if r.GetStateOrder() < e.roleOrder {
 			return
 		}
+		if transfer {
+			e.promote()
+			return
+		}
 		e.roleOrder = r.GetStateOrder()
 		if e.buffered != nil && e.buffered.GetState().GetState().GetStateOrder() < e.roleOrder {
 			e.buffered = nil
@@ -348,8 +356,6 @@ func (e *Engine) receiveClient(m *p.GameMessage, from netip.AddrPort) {
 		if assign {
 			e.roleHint = true
 			e.waitingRole = p.NodeRole_DEPUTY
-		} else if transfer {
-			e.promote()
 		}
 	}
 }
@@ -498,26 +504,23 @@ func (e *Engine) switchMaster(addr netip.AddrPort, id int32) {
 			}
 			delete(qmap, k)
 			q.m.ReceiverId = proto.Int32(id)
-			q.to = addr
-			q.sent = time.Time{}
-			q.transmitted = false
 			moved[pendingKey{addr, k.seq}] = q
 		}
 	}
 	delete(e.highest, old)
 
-	for k, q := range moved {
-		e.waiting[k] = q
+	for _, k := range orderedKeys(moved) {
+		e.reliable(moved[k].m, addr)
 	}
 	e.message = "Связь переключена на заместителя"
 }
+func (e *Engine) readyToPromote() bool {
+	v := e.player(e.id)
+	return v != nil && v.Role == p.NodeRole_DEPUTY && e.state.Order >= e.roleOrder && e.state.Order < math.MaxInt32
+}
 func (e *Engine) promote() {
-	if e.state == nil || e.state.Order == math.MaxInt32 {
-		e.finish("Не удалось продолжить игру")
+	if !e.readyToPromote() {
 		return
-	}
-	if e.state.Order < e.roleOrder-1 {
-		e.state.Order = e.roleOrder - 1
 	}
 	oldID := e.masterID
 	e.previousMaster = e.master
