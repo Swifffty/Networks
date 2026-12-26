@@ -1,12 +1,10 @@
 package network
 
 import (
-	"math"
 	"net/netip"
 	"sort"
 	"time"
 
-	"google.golang.org/protobuf/proto"
 	p "snakes_lab/protocol"
 	"snakes_lab/wire"
 )
@@ -109,7 +107,7 @@ func supersedes(m, old *p.GameMessage) bool {
 }
 
 func (e *Engine) reliable(m *p.GameMessage, to netip.AddrPort) bool {
-	if m == nil || !to.IsValid() {
+	if m == nil || !to.IsValid() || e.highest[to]-m.GetMsgSeq() >= windowSize {
 		return false
 	}
 	if _, err := wire.Marshal(m); err != nil {
@@ -175,42 +173,53 @@ func (e *Engine) refreshPending(queue map[pendingKey]*pending, k pendingKey, now
 	if e.highest[k.to]-k.seq < windowSize {
 		return true
 	}
-	if q.m.GetPlayerStatusChange() != nil {
-		if !e.statusWaiting || e.statusRequest != k.seq || e.phase != "active" {
-			delete(queue, k)
+	delete(queue, k)
+	switch {
+	case q.m.GetLeave() != nil:
+		if !e.masterMode && e.phase == "leaving" && k.to == e.master && k.seq == e.leaveRequest {
+			e.finish("")
+		}
+	case q.m.GetJoin() != nil:
+		if e.phase == "joining" && !e.joined && k.to == e.master && e.joinRequest != nil && e.joinRequest.GetMsgSeq() == k.seq {
+			m := e.messageFor(q.m.GetJoin(), 0)
+			if e.reliable(m, k.to) {
+				e.joinRequest = m
+			}
+		}
+	case q.m.GetPlayerStatusChange() != nil:
+		if e.phase != "active" || k.to != e.master || !e.statusWaiting || e.statusRequest != k.seq {
 			return false
 		}
-		if v := e.player(e.id); v != nil && v.Status == e.statusDesired {
-			delete(queue, k)
+		v := e.player(e.id)
+		if v == nil || v.Status == e.statusDesired {
 			e.statusWaiting = false
 			return false
 		}
-	}
-	if e.seq == math.MaxInt64 {
-		e.finish("Исчерпан счётчик сообщений")
-		return false
-	}
-	delete(queue, k)
-	e.seq++
-	q.m.MsgSeq = proto.Int64(e.seq)
-	q.sent = time.Time{}
-	q.transmitted = false
-	queue[pendingKey{k.to, e.seq}] = q
-	if k.to == e.master {
-		if q.m.GetJoin() != nil {
-			e.joinRequest = q.m
-		}
-		if q.m.GetPlayerStatusChange() != nil && e.statusRequest == k.seq {
-			e.statusRequest = e.seq
+		m := e.messageFor(&p.GameMessage_PlayerStatusChangeMsg{Status: e.statusDesired.Enum()}, e.masterID)
+		if e.reliable(m, k.to) {
+			e.statusRequest = m.GetMsgSeq()
 			e.statusSince = now
 			e.statusAck = false
+		} else {
+			e.statusWaiting = false
 		}
-		if q.m.GetLeave() != nil && e.leaveRequest == k.seq {
-			e.leaveRequest = e.seq
+	case q.m.GetNodeRoleChange() != nil || q.m.GetState() != nil:
+		if !e.masterMode || e.state == nil {
+			return false
 		}
-	}
-	if e.handoffStage != 0 && k.to == e.handoffPeer && e.handoffSeq == k.seq {
-		e.handoffSeq = e.seq
+		v := e.byAddr(k.to)
+		if e.phase == "leaving" {
+			if e.handoffPeer != k.to || e.handoffSeq != k.seq {
+				return false
+			}
+			if e.handoffStage == 1 && v != nil && v.Role == p.NodeRole_DEPUTY && v.ID == q.m.GetReceiverId() {
+				e.handoffSeq = e.stateTo(v)
+			} else {
+				e.finish("")
+			}
+		} else if e.phase == "active" && v != nil && v.ID == q.m.GetReceiverId() {
+			e.stateTo(v)
+		}
 	}
 	return false
 }
